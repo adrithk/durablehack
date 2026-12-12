@@ -129,25 +129,11 @@ dedup and epoch reset, and the sales desk. `tests/test_mission.py` runs whole ca
 MEO success, GEO fallback, holds, restart idempotency, LEO mode with and without signoff, the wear gate, and the
 scrap exception. The tests read `research/v1_catalog.json`.
 
-## Side reviewer (`swarm/reviewer.py`)
+## Reviewer
 
-An independent, read-only analyst that looks at what the daemon has actually done and suggests changes.
-
-```
-.venv/bin/python -m swarm.reviewer              # one review now
-.venv/bin/python -m swarm.reviewer --every 300  # one review every 300 ticks until run/STOP_REVIEWER exists
-```
-
-- It never touches the team token, never posts actions and never writes control files.
-- It opens the local DB read-only and builds an evidence pack of measured numbers (fleet and cash series, journal
-  totals by kind and status, failure reasons, repair and scrap receipts, node debris, prices, the daemon's constants).
-- It asks the model, at maximum reasoning effort, for changes. Every suggestion must cite numbers from the pack, state
-  its assumptions, show the arithmetic for its expected NEV effect, name the downside and give a check that would
-  refute it. "Change nothing" is an allowed finding.
-- Output goes to `run/review/` (the pack is `pack_t<tick>.json`). A human or the supervising engineer decides what to
-  apply; the reviewer cannot act.
-- Its LLM cost is charged to the same budget ledger as the daemon's advisory panel. One review had run by tick 3940
-  (pack at tick 3692, $1.17).
+The in-repo reviewer programs (`swarm/reviewer.py`, `swarm/intel.py`) were removed to save LLM credit. Independent review
+of the daemon's decisions is now done by a separate Astra agent outside this repo. The daemon itself is unchanged and
+still plays without any reviewer in the loop.
 
 ## What actually happened in the match
 
