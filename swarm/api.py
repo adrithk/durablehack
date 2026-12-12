@@ -66,8 +66,12 @@ class Api:
         return body
 
     def sample_duty(self, store, tick, label):
-        """One full register sample per trial phase, within the free quota. Never retry."""
-        if label not in ("before", "check", "after", "followup") or store.get("duty_sample_" + label) is not None:
+        """One full sample per trial phase, or a rate-limited rolling observation."""
+        if label == "rollout":
+            from .rollout import SAMPLE_GAP
+            if tick - store.get("telemetry_last_tick", -10**9) < SAMPLE_GAP:
+                return
+        elif label not in ("before", "check", "after", "followup") or store.get("duty_sample_" + label) is not None:
             return
         if tick - store.get("telemetry_last_tick", -10**9) < 33:
             return

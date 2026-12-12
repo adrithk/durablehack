@@ -48,7 +48,7 @@ including the roughly 700 ticks we spent below the do-nothing baseline.
 | `swarm/lock.py` | Exclusive file lock so only one process acts on the team token. |
 | `flight_sw/ascent_v1.py`, `flight_sw/rtls_v1.py` | Ascent guidance and stage-1 return-to-launch-site programs (`def step(telem, mem)`). |
 | `site_sw/pod_fdir_v2.py` | Default autonomy for new pods and spent stages. Handles thermal limits, battery, SEUs and conjunctions. |
-| `swarm/duty.py`, `site_sw/pod_fdir_v3.py` | Optional single-pod trial for running on loop B while loop A is isolated. |
+| `swarm/duty.py`, `swarm/rollout.py`, `site_sw/pod_fdir_v3.py` | Single-pod trial and optional staged rollout for running on loop B while loop A is isolated. |
 | `tools/teststand.py` | One-shot paid qualification run (flight $2,000, autonomy $750). Never retries. Records a pass in the registry. |
 | `tools/fetch_free.py` | Pulls free endpoints into `research/`. |
 | `research/R1..R6_*.md` | Pre-flight research and an adversarial verdict memo. |
@@ -110,6 +110,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | `signoffs/BIG_SPEND` | Max dollars per proposal | 260000 |
 | `signoffs/MAX_PODS` | Revenue pod slots, including pending kits. Support flights and lost pods do not occupy slots. | 40 |
 | `signoffs/DUTY_CANARY` | Assembly ID of the one earning pod approved for the loop B trial | Optional |
+| `signoffs/DUTY_ROLLOUT` | Exact program ID approved for gradual expansion following a successful trial | Optional |
 | `signoffs/LEO_OK` | Permit deploying in `leo_return` under the debris limits above | present |
 | `run/MODE` | `leo` or `tug` | `leo`, later `tug` |
 
@@ -132,8 +133,16 @@ the signed pod using loop B under v2. The daemon pins its ID and source hash in 
 waits for the upload receipt, then binds the new program to that pod only.
 With stable pressure, temperature, health and power, the trial moves from 55% to 65% after
 four stable readings and to 75% after 24. A loss of margin resets the ramp.
-Duty goes to zero above 325 K. Removing `signoffs/DUTY_CANARY` requests the previous program
-at the next eligible idle contact. Verify the restore receipt in the journal.
+Duty goes to zero above 325 K. Removing `signoffs/DUTY_CANARY` requests restoration of the previous
+program on all confirmed trial pods, one at a time during idle contacts. Check the journal for receipts.
+
+After separate rollout approval, the daemon samples full telemetry at most once every 40 ticks.
+It binds at most one extra pod per 80 ticks, up to `MAX_PODS`. Each candidate must be earning,
+at least 95% healthy, below 300 K, and running at 55% on loop B. The verifier repeats the selection.
+At least one upgraded pod must be at 75% on stable loop B. The newest must have reached stable
+75% or recovered to full dual-loop operation. Existing trial pods must be below 310 K with no
+reported faults or power loss beyond 2%. Stale data, an unresolved bind, or any rollback blocks
+further expansion. Remove `signoffs/DUTY_ROLLOUT` to pause additions and leave existing bindings in place.
 
 ## Tests
 

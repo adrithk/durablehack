@@ -284,3 +284,103 @@ def test_salesdesk(env):
     st.snap_put("contracts", 2300, {"contracts": [good]})
     props = salesdesk.proposals(w)
     assert len(props) == 1 and verifier.verify(props[0], w, st).ok
+
+
+def test_duty_rollout_qualifies_each_pod_and_survives_restart(env):
+    import hashlib
+    from swarm import duty, rollout
+    st, w, tmp = env
+    (tmp / "MAX_PODS").write_text("3")
+    (tmp / "DUTY_CANARY").write_text("asm-1")
+    (tmp / "LIVE").write_text("go")
+    w.reg_put("programs", duty.SITE_PROG[0], {"id": "edge-old"})
+    w.reg_put("programs", duty.TRIAL, {"id": "edge-new"})
+    st.set("duty_trial", dict(target="asm-1", prior="edge-old", program="edge-new",
+                              sha256=hashlib.sha256(duty.SOURCE.read_bytes()).hexdigest()))
+    pods, pulse, sample = {}, [], {}
+    for i in range(1, 4):
+        aid, label = f"asm-{i}", f"uav_kit_{i}"
+        pods[str(i)] = dict(asm=aid, kit=label, status="earning")
+        pulse.append(dict(assembly_id=aid, label=label, bus_temp_k=293, battery_kwh=150, power_ratio=1,
+                          has_fault=False, health=.98, link_tier="high_gain_pass", node_id=duty.LEO))
+        sample[aid] = dict(label=label, battery_kwh=150, last_power_ratio=1, last_thermal_ratio=1, health=.98,
+                           hardware=dict(bus_temp_k=293, coolant_loop_cmd=2, loop_b_kpa=240),
+                           policy=dict(duty_cycle=.55), site_autonomy_program_id="edge-old")
+    st.set("mission", dict(step="next", pods=pods))
+
+    def qualify(aid):
+        sample[aid].update(site_autonomy_program_id="edge-new", policy=dict(duty_cycle=.75),
+                           site_autonomy_mem=dict(ticks=80, stable_b=24, peak_k=305))
+
+    def observe(tick):
+        st.set("current_tick", tick)
+        st.snap_put("whoami", tick, dict(tick=tick, company_id=config.COMPANY_ID))
+        st.add_packets(0, [dict(seq=st.get("last_seq") + 1, kind="telemetry_pulse", tick=tick,
+                                data=dict(assemblies=pulse))])
+        st.snap_put("duty_rollout", tick, sample)
+
+    def bind(aid, tick, status="confirmed"):
+        prop = duty._proposal("bind", dict(kind="bind_site_autonomy", assembly_id=aid, program_id="edge-new"))
+        key = executor.idem_key(prop["id"], prop["actions"])
+        st.journal_add(key, tick, "mission", prop["actions"], 0, status, 0)
+        st.journal_update(key, status, receipts=[dict(ok=status == "confirmed", tick=tick+1)])
+        return key
+
+    bind("asm-1", 2220)
+    qualify("asm-1")
+    observe(2300)
+    assert not rollout.should_sample(w) and duty.proposal(w) is None
+    flag = tmp / "DUTY_ROLLOUT"
+    flag.write_text("edge-wrong")
+    assert duty.proposal(w) is None
+    flag.write_text("edge-new")
+    assert rollout.should_sample(w)
+    st.set("telemetry_last_tick", 2300)
+    assert not rollout.should_sample(w)
+    prop = duty.proposal(w)
+    assert prop["actions"][0]["assembly_id"] == "asm-2" and verifier.verify(prop, w, st).ok
+    wrong = dict(prop, actions=[dict(prop["actions"][0], assembly_id="asm-3")])
+    assert not verifier.verify(wrong, w, st).ok
+    assert not verifier.verify(dict(prop, actions=prop["actions"] * 2), w, st).ok
+    flag.unlink()
+    assert not verifier.verify(prop, w, st).ok
+    flag.write_text("edge-new")
+    for state in ("queued", "unconfirmed", "failed", "deferred", "error"):
+        bind("asm-2", 2300, state)
+        assert duty.proposal(World(st)) is None
+    bind("asm-2", 2300)
+    qualify("asm-2")
+    observe(2379)
+    assert duty.proposal(World(st)) is None
+    observe(2380)
+    w = World(st)
+    assert duty.proposal(w)["actions"][0]["assembly_id"] == "asm-3"
+    st.set("current_tick", 2387)
+    assert duty.proposal(w) is None
+    for obj, field, value in [(pulse[0], "has_fault", True), (pulse[0], "bus_temp_k", 311),
+                              (pulse[1], "power_ratio", .8), (sample["asm-1"], "last_thermal_ratio", .8),
+                              (sample["asm-2"]["site_autonomy_mem"], "stable_b", 12),
+                              (sample["asm-2"]["site_autonomy_mem"], "peak_k", 320),
+                              (sample["asm-3"], "health", .92), (sample["asm-3"]["policy"], "duty_cycle", 1),
+                              (sample["asm-3"]["hardware"], "loop_b_kpa", 190)]:
+        previous, obj[field] = obj[field], value
+        observe(2388)
+        assert duty.proposal(w) is None, field
+        obj[field] = previous
+    pulse[1]["bus_temp_k"] = 326
+    observe(2390)
+    assert duty.proposal(w)["actions"] == [dict(kind="bind_site_autonomy", assembly_id="asm-2", program_id="edge-old")]
+
+
+def test_rolling_observation_quota(env, monkeypatch):
+    from swarm.api import Api
+    st, _, _ = env
+    api = Api.__new__(Api)
+    calls = []
+    def read(*args, **kwargs):
+        calls.append(args)
+        return {"assemblies": {"a": {"id": "a"}}}
+    monkeypatch.setattr(api, "_req", read)
+    for tick in (1, 2, 40, 41, 42):
+        api.sample_duty(st, tick, "rollout")
+    assert len(calls) == 2 and st.snap_tick("duty_rollout") == 41

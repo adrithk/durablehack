@@ -2,7 +2,7 @@
 verify(proposal, world, store) -> Verdict(ok, reasons, est_cost). A proposal = {"id","source","actions":[...],"rationale"}."""
 import re
 from dataclasses import dataclass, field
-from . import config
+from . import config, rollout
 from .vmlint import lint_source
 
 REQUIRED = {
@@ -127,6 +127,10 @@ def verify(proposal, world, store) -> Verdict:
         if not isinstance(a, dict) or "kind" not in a:
             reasons.append(f"{tag}: not an action object"); continue
         k = a["kind"]
+        if k == "bind_site_autonomy" and a.get("program_id") in (
+                config.DUTY_TRIAL_PROGRAM, (store.get("duty_trial") or {}).get("program")):
+            if len(actions) != 1 or proposal.get("id") != "hk-duty-bind":
+                reasons.append(f"{tag}: duty rollout requires one dedicated bind")
         if k == "scrap_assembly":
             # single exception to the deny-list: the mission may scrap its OWN spent, off-Earth lifter stage
             ent = world.registry["assemblies"].get(a.get("assembly_id")) or {}
@@ -185,9 +189,11 @@ def _gates(tag, a, world, store, source=None):
         pid = (reg["programs"].get(name) or {}).get("id")
         trial = store.get("duty_trial") or {}
         if a.get("program_id") in (name, pid, trial.get("program")):
+            aid = a.get("assembly_id")
             if not (source == "mission" and pid and a.get("program_id") == pid == trial.get("program")
-                    and a.get("assembly_id") == trial.get("target")):
-                r.append(f"{tag}: duty trial restricted to its single registered pod")
+                    and aid and rollout.signed("DUTY_CANARY") == trial.get("target")
+                    and (aid == trial.get("target") or aid == rollout.next_target(world))):
+                r.append(f"{tag}: duty trial restricted to the canary or next qualified pod")
     if k in ("upload_flight_software", "upload_site_autonomy"):
         entry = "step" if k == "upload_flight_software" else "step_site"
         for v in lint_source(a.get("source") or "", entry):

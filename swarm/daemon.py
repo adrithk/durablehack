@@ -3,7 +3,7 @@
   .venv/bin/python -m swarm.daemon --live     # live: also needs the file signoffs/LIVE
 Kill switch: touch run/STOP.   Pause proposing (keep ingesting): touch run/PAUSED."""
 import argparse, json, logging, logging.handlers, queue, sys, threading, time
-from . import config, lock, salesdesk, digest, duty
+from . import config, lock, salesdesk, digest, duty, rollout
 from .api import Api
 from .store import Store
 from .ingest import Ingestor
@@ -82,9 +82,14 @@ def main(argv=None):
             paused = config.PAUSE_FILE.exists()
             if not paused:
                 sample = config.RUN / "DUTY_SAMPLE"
-                if sample.is_file() and ex.is_live() and not ex.busy() and world.whoami().get("company_id") == config.COMPANY_ID:
+                if ex.is_live() and not ex.busy() and world.whoami().get("company_id") == config.COMPANY_ID:
                     try:
-                        api.sample_duty(store, tick, sample.read_text().strip())
+                        if sample.is_file():
+                            phase = sample.read_text().strip()
+                            if phase != "rollout":
+                                api.sample_duty(store, tick, phase)
+                        if not mission.s.get("hold") and rollout.should_sample(world):
+                            api.sample_duty(store, tick, "rollout")
                     except Exception as e:
                         log.warning("duty sample failed: %s", type(e).__name__)
                 for prop in salesdesk.proposals(world):
