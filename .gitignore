@@ -1,0 +1,18 @@
+.env
+run/
+.venv
+__pycache__/
+signoffs/
+*.db
+*.db-wal
+*.db-shm
+.pytest_cache/
+spacerace-docs
+.claude/
+*.pyc
+# research: only the public catalog snapshot the tests need and our own post-launch analyses are published
+research/*
+!research/v1_catalog.json
+!research/S1_wear_law.md
+!research/S2_transfer_fuel.md
+!research/S3_market_pod_design.md

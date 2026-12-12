@@ -1,0 +1,10 @@
+anthropic
+httpx
+websockets
+numpy
+scipy
+matplotlib
+fastapi
+uvicorn
+python-dotenv
+pytest
