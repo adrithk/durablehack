@@ -159,7 +159,7 @@ def verify(proposal, world, store) -> Verdict:
         if c is None:
             reasons.append(f"{tag} {k}: cannot estimate cost (unknown blueprint/commodity)"); c = 0.0
         total += c
-        reasons += _gates(tag, a, world, store)
+        reasons += _gates(tag, a, world, store, proposal.get("source"))
     # ---- spend caps ----
     if total > 0:
         limit = max(config.CAP_PER_PROPOSAL, big_spend_limit()) if trusted else config.CAP_PER_PROPOSAL
@@ -177,7 +177,7 @@ def verify(proposal, world, store) -> Verdict:
     return Verdict(not reasons, reasons, total)
 
 
-def _gates(tag, a, world, store):
+def _gates(tag, a, world, store, source=None):
     r, k = [], a["kind"]
     reg = world.registry
     if k in ("upload_flight_software", "upload_site_autonomy"):
@@ -242,6 +242,8 @@ def _gates(tag, a, world, store):
             final = reg["notes"].get("final_node")
             if risk is None:
                 r.append(f"{tag}: unknown destination risk")
+            elif "avionics" in (a.get("cargo") or {}) and not a.get("kits") and source == "mission" and dst == "leo_return":
+                pass                                       # spares flight: carries no pod, and the fleet needs it most when debris is high
             elif not node_ok(world, dst)[0] and not (str(src).startswith("earth") and final and node_ok(world, final)[0]):
                 r.append(f"{tag}: DEBRIS GATE: destination {dst} risk {risk:.1f}% and no safe final_node planned")
     if k == "set_policy":

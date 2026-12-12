@@ -336,3 +336,43 @@ def test_repair_tender_flow(tmp_path, monkeypatch):
     assert (tmp_path / "REPAIR_OK").exists()
     assert any(a.get("blueprint_id") == "uav_tender" for x in trace for a in x[4])
     assert not [x for x in trace if x[2] == "rejected"]
+
+
+def test_parts_starved_repair_salvages_a_stage_and_requests_spares(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "RUN", tmp_path)
+    (tmp_path / "MODE").write_text("leo"); (tmp_path / "LEO_OK").write_text("x")
+    ms, srv, trace, st = run_campaign(tmp_path, monkeypatch, max_pods=2, max_ticks=200)
+    M.REPAIR_ENABLED_FILE.write_text("x")
+    monkeypatch.setattr(M, "SUPPLY_MIN_SICK", 2)
+    pods = [p["asm"] for p in ms.s["pods"].values() if p.get("asm")]
+    stages = [p["tug"] for p in ms.s["pods"].values() if p.get("tug")]
+    assert len(pods) == 2 and len(stages) == 2
+    for a in pods:
+        srv.asm[a]["health"] = 0.6
+    srv.asm[stages[0]]["health"], srv.asm[stages[1]]["health"] = 0.7, 0.5
+    srv.step()
+    hk = ms._housekeeping()
+    assert hk["actions"][0]["kind"] == "repair_assembly"            # healthy-enough stages are kept while parts last
+    ms.on_result({"source": "mission", "idem": "uav-" + hk["id"] + "-abc", "status": "failed", "actions": hk["actions"],
+                  "receipts": [{"ok": False, "summary": "off-Earth robotic repair at 'leo_return' requires 1.24t structural_parts (have 0.36t) + 0.27t avionics (have 0.02t)"}]})
+    assert ms.s["parts_short"] and ms.s["avio_short"]
+    hk = ms._housekeeping()
+    assert hk["actions"] == [{"kind": "scrap_assembly", "assembly_id": stages[1]}]     # weakest stage first
+    from swarm import verifier
+    assert verifier.verify(hk, ms.world, st).ok
+    del srv.asm[stages[1]]
+    srv.step()
+    hk = ms._housekeeping()
+    assert hk["actions"][0]["kind"] == "repair_assembly"            # one stage per observed shortage, then repairs resume
+    assert (tmp_path / "SUPPLY").exists() and ms.s["supply_tick"]   # avionics only comes from Earth
+    (tmp_path / "SUPPLY").unlink()
+    ms.s["avio_short"] = ms.world.tick
+    ms._housekeeping()
+    assert not (tmp_path / "SUPPLY").exists()                       # rate limited
+    ms.s["supply_tick"] = -9999
+    for a in pods:
+        srv.asm[a]["health"] = 0.95
+    srv.step()
+    ms.s["avio_short"] = ms.world.tick
+    ms._housekeeping()
+    assert not (tmp_path / "SUPPLY").exists()                       # no flight for a healthy fleet

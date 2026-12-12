@@ -20,7 +20,10 @@ POD_EST_COST = 211_000.0
 TENDER_BP = "uav_tender"                                   # repair tender: a fabricator co-located with the LEO pods
 TENDER_MODULES = ["fabricator", "solar_array", "radiator"]  # 8.35 t; in-orbit repair needs a Fabricator at the node
 TENDER_EST_COST = 90_000.0
-SUPPLY_CARGO = {"avionics": 2.0, "lox": 11.5}              # repair spares for the tender + depot LOX for the next tug
+SUPPLY_CARGO = {"avionics": 6.0, "structural_parts": 7.5}  # repair spares: avionics only comes from Earth; parts are cheaper here than a scrapped stage
+SUPPLY_EVERY_TICKS = 80                                    # at most one automatic spares flight per this many ticks
+SUPPLY_MIN_TICKS_LEFT = 600
+SUPPLY_MIN_SICK = 3                                        # pods below 0.8 health before a spares flight is worth it
 LIFTER_BP = "bp_starter_lifter_mk1"
 LIFTER_EST_COST = 150_000.0
 FLIGHT_PROGS = {"ascent": ("uav_ascent", "flight_sw/ascent_v1.py"), "booster_landing": ("uav_booster", "flight_sw/rtls_v1.py")}
@@ -198,8 +201,30 @@ class Mission:
         # Scrapped stages leave structural_parts in the node; the schema says repair is $0 when those are present.
         if REPAIR_ENABLED_FILE.exists():
             pods = [p.get("asm") for p in self.s["pods"].values() if p.get("asm")]
-            stages = [x for p in self.s["pods"].values() for x in [p.get("tug")] + list(p.get("tankers") or []) if x]
-            for aid in pods + stages:                        # pods first: they earn; stages only carry NEV value
+            if self.s.get("parts_short") and tick - self.s.get("parts_scrap_tick", -999) >= 6:
+                # a pod repair was refused for lack of structural_parts: salvage the weakest parked stage (+6.3 t parts)
+                cand = [(float(asm[x]["health"]), x) for p in self.s["pods"].values() if p.get("status") != "building"
+                        for x in [p.get("tug")] + list(p.get("tankers") or [])
+                        if x and x in asm and x not in pods and asm[x].get("node_id") == LEO and not asm[x].get("in_transit")
+                        and asm[x].get("health") is not None and asm[x].get("label") != p.get("kit")]
+                if cand:
+                    h, sid = min(cand)
+                    self.s["parts_scrap_tick"], self.s["parts_short"] = tick, None
+                    for k in [k for k in tried if k.startswith("r")]:
+                        del tried[k]                         # retry the pod repairs as soon as the parts land
+                    tried[sid] = tick
+                    self.world.reg_put("assemblies", sid, {"node_id": LEO, "spent_stage": True})
+                    self._save()
+                    return {"id": f"hk-scrap-{sid}-{tick}", "source": "mission", "actions": [{"kind": "scrap_assembly", "assembly_id": sid}],
+                            "rationale": f"pod repairs starved of structural_parts: salvage spent stage {sid} (health {h})"}
+            sick = [x for x in pods if x in asm and asm[x].get("health") is not None and float(asm[x]["health"]) < 0.8]
+            if self.s.get("avio_short") and tick - self.s.get("supply_tick", -9999) >= SUPPLY_EVERY_TICKS and len(sick) >= SUPPLY_MIN_SICK \
+                    and config.MATCH_END_TICK - tick >= SUPPLY_MIN_TICKS_LEFT:
+                self.s["supply_tick"], self.s["avio_short"] = tick, None
+                (config.RUN / "SUPPLY").write_text(str(tick))    # picked up by _st_next when the pipeline is idle
+                self._save()
+                log.info("repairs starved of avionics: spares flight requested")
+            for aid in pods:                                 # pods only: they earn; never spend spares on parked stages
                 a = asm.get(aid)
                 if a and a.get("node_id") == LEO and not a.get("in_transit") and a.get("health") is not None \
                         and float(a["health"]) < (REPAIR_BELOW if aid in pods else 0.60) and tick - tried.get("r" + aid, -9999) >= 40:
@@ -230,6 +255,14 @@ class Mission:
         """row = finished journal row (confirmed | deferred | failed | unconfirmed) with receipts."""
         s = self.s
         if not row or row.get("source") != "mission" or row["idem"] in s["seen"]:
+            return
+        if row["idem"].startswith("uav-hk-repair-"):
+            import re
+            for r in row.get("receipts") or []:
+                for need, what, have in re.findall(r"([\d.]+)t (\w+) \(have ([\d.]+)t\)", str(r.get("summary") or "")):
+                    if float(have) < float(need) and what in ("structural_parts", "avionics"):
+                        s["parts_short" if what == "structural_parts" else "avio_short"] = self.world.tick
+            self._save()
             return
         if not row["idem"].startswith(f"uav-{self._pid()}-"):
             return                                         # stale result for a step we already left
