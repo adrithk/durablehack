@@ -315,8 +315,11 @@ def test_duty_rollout_qualifies_each_pod_and_survives_restart(env):
     def observe(tick):
         st.set("current_tick", tick)
         st.snap_put("whoami", tick, dict(tick=tick, company_id=config.COMPANY_ID))
-        st.add_packets(0, [dict(seq=st.get("last_seq") + 1, kind="telemetry_pulse", tick=tick,
-                                data=dict(assemblies=pulse))])
+        seq = st.get("last_seq")
+        start = max(tick - 40, st.latest("telemetry_pulse")["tick"] + 1)
+        st.add_packets(0, [dict(seq=seq+i+1, kind="telemetry_pulse", tick=n, data=dict(assemblies=pulse))
+                           for i, n in enumerate(range(start, tick + 1))])
+        st.snap_put("duty_previous", tick-40, sample)
         st.snap_put("duty_rollout", tick, sample)
 
     def bind(aid, tick, status="confirmed"):
@@ -326,16 +329,16 @@ def test_duty_rollout_qualifies_each_pod_and_survives_restart(env):
         st.journal_update(key, status, receipts=[dict(ok=status == "confirmed", tick=tick+1)])
         return key
 
-    bind("asm-1", 2220)
+    bind("asm-1", 2240)
     qualify("asm-1")
-    observe(2300)
+    observe(2400)
     assert not rollout.should_sample(w) and duty.proposal(w) is None
     flag = tmp / "DUTY_ROLLOUT"
     flag.write_text("edge-wrong")
     assert duty.proposal(w) is None
     flag.write_text("edge-new")
     assert rollout.should_sample(w)
-    st.set("telemetry_last_tick", 2300)
+    st.set("telemetry_last_tick", 2400)
     assert not rollout.should_sample(w)
     prop = duty.proposal(w)
     assert prop["actions"][0]["assembly_id"] == "asm-2" and verifier.verify(prop, w, st).ok
@@ -346,29 +349,39 @@ def test_duty_rollout_qualifies_each_pod_and_survives_restart(env):
     assert not verifier.verify(prop, w, st).ok
     flag.write_text("edge-new")
     for state in ("queued", "unconfirmed", "failed", "deferred", "error"):
-        bind("asm-2", 2300, state)
+        bind("asm-2", 2400, state)
         assert duty.proposal(World(st)) is None
-    bind("asm-2", 2300)
+    bind("asm-2", 2400)
     qualify("asm-2")
-    observe(2379)
+    observe(2559)
     assert duty.proposal(World(st)) is None
-    observe(2380)
+    observe(2560)
     w = World(st)
     assert duty.proposal(w)["actions"][0]["assembly_id"] == "asm-3"
-    st.set("current_tick", 2387)
+    prior = st.snap("duty_previous")
+    prior["asm-2"]["policy"]["duty_cycle"] = .55
+    st.snap_put("duty_previous", 2520, prior)
     assert duty.proposal(w) is None
-    for obj, field, value in [(pulse[0], "has_fault", True), (pulse[0], "bus_temp_k", 311),
+    st.snap_put("duty_previous", 2520, sample)
+    assert duty.proposal(w) is not None
+    st.set("current_tick", 2567)
+    assert duty.proposal(w) is None
+    for i, (obj, field, value) in enumerate([(pulse[0], "has_fault", True), (pulse[0], "bus_temp_k", 311),
                               (pulse[1], "power_ratio", .8), (sample["asm-1"], "last_thermal_ratio", .8),
                               (sample["asm-2"]["site_autonomy_mem"], "stable_b", 12),
                               (sample["asm-2"]["site_autonomy_mem"], "peak_k", 320),
                               (sample["asm-3"], "health", .92), (sample["asm-3"]["policy"], "duty_cycle", 1),
-                              (sample["asm-3"]["hardware"], "loop_b_kpa", 190)]:
+                              (sample["asm-3"]["hardware"], "loop_b_kpa", 190)]):
         previous, obj[field] = obj[field], value
-        observe(2388)
+        observe(2620 + i*50)
         assert duty.proposal(w) is None, field
         obj[field] = previous
+    observe(3100)
+    assert duty.proposal(w) is not None
+    st.db.execute("DELETE FROM packets WHERE tick=3080")
+    assert duty.proposal(w) is None
     pulse[1]["bus_temp_k"] = 326
-    observe(2390)
+    observe(3150)
     assert duty.proposal(w)["actions"] == [dict(kind="bind_site_autonomy", assembly_id="asm-2", program_id="edge-old")]
 
 
@@ -384,3 +397,4 @@ def test_rolling_observation_quota(env, monkeypatch):
     for tick in (1, 2, 40, 41, 42):
         api.sample_duty(st, tick, "rollout")
     assert len(calls) == 2 and st.snap_tick("duty_rollout") == 41
+    assert st.snap_tick("duty_previous") == 1

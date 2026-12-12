@@ -81,6 +81,8 @@ class Api:
         assemblies = body.get("assemblies") or {}
         if isinstance(assemblies, list):
             assemblies = {a.get("assembly_id") or a.get("id"): a for a in assemblies}
+        if label == "rollout" and store.snap_tick("duty_rollout") >= 0:
+            store.snap_put("duty_previous", store.snap_tick("duty_rollout"), store.snap("duty_rollout"))
         store.snap_put("duty_" + label, body.get("tick", tick), assemblies)
         log.info("saved duty sample %s at tick %s", label, body.get("tick", tick))
 

@@ -137,11 +137,12 @@ Duty goes to zero above 325 K. Removing `signoffs/DUTY_CANARY` requests restorat
 program on all confirmed trial pods, one at a time during idle contacts. Check the journal for receipts.
 
 After separate rollout approval, the daemon samples full telemetry at most once every 40 ticks.
-It binds at most one extra pod per 80 ticks, up to `MAX_PODS`. Each candidate must be earning,
+It binds at most one extra pod per 160 ticks, up to `MAX_PODS`. Each candidate must be earning,
 at least 95% healthy, below 300 K, and running at 55% on loop B. The verifier repeats the selection.
-At least one upgraded pod must be at 75% on stable loop B. The newest must have reached stable
+Two full samples about 40 ticks apart must each show at least one upgraded pod at 75% on stable loop B.
+The newest must have reached stable
 75% or recovered to full dual-loop operation. Existing trial pods must be below 310 K with no
-reported faults or power loss beyond 2%. Stale data, an unresolved bind, or any rollback blocks
+reported faults or power loss beyond 2% throughout the observation window. Missing pulses, stale data, an unresolved bind, or any rollback blocks
 further expansion. Remove `signoffs/DUTY_ROLLOUT` to pause additions and leave existing bindings in place.
 
 ## Tests
