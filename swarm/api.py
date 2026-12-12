@@ -65,6 +65,21 @@ class Api:
         store.snap_put("telemetry", tick, body)
         return body
 
+    def sample_duty(self, store, tick, label):
+        """One full register sample per trial phase, within the free quota. Never retry."""
+        if label not in ("before", "check", "after", "followup") or store.get("duty_sample_" + label) is not None:
+            return
+        if tick - store.get("telemetry_last_tick", -10**9) < 33:
+            return
+        store.set("telemetry_last_tick", tick, commit=False)
+        store.set("duty_sample_" + label, tick)
+        body = self._req("GET", config.METERED_GET, False, params={"compact": 0})
+        assemblies = body.get("assemblies") or {}
+        if isinstance(assemblies, list):
+            assemblies = {a.get("assembly_id") or a.get("id"): a for a in assemblies}
+        store.snap_put("duty_" + label, body.get("tick", tick), assemblies)
+        log.info("saved duty sample %s at tick %s", label, body.get("tick", tick))
+
     # ---------- writes (Executor / TestStand only) ----------
     def post_actions(self, actions, idempotency_key):
         assert idempotency_key and 1 <= len(actions) <= 64

@@ -376,3 +376,68 @@ def test_parts_starved_repair_salvages_a_stage_and_requests_spares(tmp_path, mon
     ms.s["avio_short"] = ms.world.tick
     ms._housekeeping()
     assert not (tmp_path / "SUPPLY").exists()                       # no flight for a healthy fleet
+
+
+def test_resync_after_completed_resupply_still_honors_pod_limit(tmp_path, monkeypatch):
+    ms, srv, _, st = run_campaign(tmp_path, monkeypatch, max_pods=1)
+    ms.s.update(pod=2, step="next", f=0)
+    ms.pod().update(kind="supply", status="supply", launches=1)
+    ms.resync()
+    srv.step()
+    srv.step()
+    assert ms.next_proposal() is None
+    assert ms.s["pod"] == 2 and ms.s["step"] == "next" and ms.pod()["status"] == "supply"
+    assert "MAX_PODS" in ms.s["waiting"] and ms.revenue_pod_count() == 1
+
+
+def test_revenue_slots_ignore_support_and_lost_without_reusing_ids(tmp_path, monkeypatch):
+    ms, srv, _, st = run_campaign(tmp_path, monkeypatch)
+    p = ms.pod()
+    assert ms.revenue_pod_count() == 1
+    for i, kind in ((2, "tender"), (3, "supply")):
+        ms.s["pods"][str(i)] = {"kind": kind, "status": kind, "kit": f"uav_kit_{i}"}
+    ms.s["pods"]["4"] = {"status": "abandoned_after_reset"}
+    ms.s["pods"]["5"] = {"status": "lost"}
+    ms.s.update(pod=3, step="next")
+    assert ms.revenue_pod_count() == 1 and not ms.can_replicate()[0]
+    del srv.asm[p["asm"]]
+    srv.earning.clear()
+    srv.step()
+    assert ms.revenue_pod_count() == 1
+    srv.step()
+    srv.step()
+    assert ms.revenue_pod_count() == 0
+    ms.s["pod"] = 6
+    ms.pod()
+    assert ms.revenue_pod_count() == 1
+
+
+def test_supply_two_batches_restart_and_partial_receipt(tmp_path, monkeypatch):
+    from swarm import verifier
+    ms, srv, _, st = run_campaign(tmp_path, monkeypatch, max_ticks=1)
+    ms.s.update(step="buy", f=0, bought=[], wait_until=0)
+    ms.pod()["kind"] = "supply"
+    (tmp_path / "BIG_SPEND").write_text("400000")
+    cat = ms.world.catalog()
+    cat["spot_prices_by_hub"][config.HOME_PAD].update(
+        lox=240, lch4=350, lh2=605, avionics=28575, structural_parts=3410)
+    st.snap_put("catalog", srv.tick, cat)
+    def receipt(prop, oks):
+        ms.on_result({"source": "mission", "idem": executor.idem_key(prop["id"], prop["actions"]),
+                      "status": "confirmed" if all(oks) else "failed", "actions": prop["actions"],
+                      "receipts": [{"ok": ok} for ok in oks]})
+    fuel = ms.next_proposal()
+    assert {a["commodity"] for a in fuel["actions"]} == set(M.BUY)
+    assert verifier.verify(fuel, ms.world, st).ok
+    receipt(fuel, [True]*3)
+    assert ms.s["step"] == "buy" and not ms.s["att"].get(ms._key())
+    ms = M.Mission(st, World(st))
+    spares = ms.next_proposal()
+    assert {a["commodity"] for a in spares["actions"]} == set(M.SUPPLY_CARGO)
+    assert verifier.verify(spares, ms.world, st).ok
+    assert not verifier.verify(dict(fuel, actions=fuel["actions"] + spares["actions"]), ms.world, st).ok
+    receipt(spares, [True, False])
+    retry = ms.next_proposal()
+    assert retry["actions"] == spares["actions"][1:]
+    receipt(retry, [True])
+    assert ms.s["step"] == "fuel"

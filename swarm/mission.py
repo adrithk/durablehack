@@ -297,7 +297,9 @@ class Mission:
             if q.get("status") == "earning" and q.get("asm") and q["asm"] not in asm:
                 q["status"] = "lost"
         was = f"p{s['pod']}f{s['f']}:{s['step']}"
-        if p.get("status") == "earning":
+        # A finished supply or tender mission has no pending kit to rebuild.
+        # Stay between missions so every new pod still passes can_replicate().
+        if s["step"] == "next" or p.get("status") == "earning":
             s["step"] = "next"
         elif p.get("asm") and p["asm"] in asm:
             s["step"] = "bind"
@@ -401,11 +403,14 @@ class Mission:
         todo = [c for c in BUY if c not in self.s["bought"]]
         if float((self._asm(self.s["pad_lifter"]) or {}).get("fuel_t") or 0) > 515:
             todo = []                                       # lifter on the pad is already fuelled (after a resync)
-        if not todo and not [c for c in self._cargo() if c not in BUY and c not in self.s["bought"]]:
+        extra = self._cargo()
+        # Fuel and spares can exceed the signed cap together. Confirm fuel first.
+        # Tanker payload is also propellant, so keep it in the fuel quantities.
+        if not todo:
+            todo = [c for c in extra if c not in BUY and c not in self.s["bought"]]
+        if not todo:
             self._go("fuel")
             return None
-        extra = self._cargo()
-        todo += [c for c in extra if c not in BUY and c not in self.s["bought"]]
         return [{"kind": "spot_trade", "node_id": config.HOME_PAD, "commodity": c, "delta_tonnes": round(BUY.get(c, 0.0) + extra.get(c, 0.0), 2)} for c in todo]
 
     def _cargo(self):
@@ -417,8 +422,11 @@ class Mission:
         for a, ok in zip(acts, oks):
             if ok:
                 self.s["bought"].append(a["commodity"])
-        if all(c in self.s["bought"] for c in list(BUY) + list(self._cargo())):
-            self._go("fuel")
+        if all(oks):
+            # A successful first batch isn't a retry. The action hash distinguishes
+            # the batches and bought[] survives a daemon restart between them.
+            if all(c in self.s["bought"] for c in self._cargo()):
+                self._go("fuel")
         elif not self._bump():
             self._hold("propellant purchase failed: " + " | ".join(str(r.get("summary"))[:120] for r in rec))
 
@@ -778,9 +786,27 @@ class Mission:
             self._go("lifter")
         return None
 
+    def revenue_pod_count(self):
+        """Count occupied revenue slots, independently of the mission ID sequence."""
+        pulses = self.store.packets(kind="telemetry_pulse", limit=3, desc=True)
+        # Keep a slot through a missing pulse. Never infer losses from empty feeds.
+        frames = [p["data"].get("assemblies") or [] for p in pulses]
+        complete = len(frames) == 3 and all(frames)
+        seen = {a.get("assembly_id") for frame in frames for a in frame}
+        labels = {a.get("label") for frame in frames for a in frame}
+        slots = set()
+        for key, p in self.s["pods"].items():
+            if p.get("kind") in ("supply", "tender") or p.get("status") in ("lost", "abandoned_after_reset"):
+                continue
+            if (complete and p.get("status") == "earning" and p.get("asm")
+                    and p["asm"] not in seen and p.get("kit") not in labels):
+                continue
+            slots.add(p.get("kit") or key)                   # also reserve a slot for a pending kit
+        return len(slots)
+
     def can_replicate(self):
         s, w = self.s, self.world
-        if s["pod"] >= max_pods():
+        if self.revenue_pod_count() >= max_pods():
             return False, f"signoffs/MAX_PODS allows {max_pods()} pod(s)"
         if self.pod().get("status") not in ("earning", "abandoned_after_reset", "lost", "tender", "supply"):
             return False, "previous pod not earning"
@@ -818,7 +844,7 @@ class Mission:
         out = [f"mission state: mode={mode()} pod {s['pod']} flight {s['f']} step '{s['step']}'  hold={s.get('hold')}  waiting={s.get('waiting')}",
                "mode 'leo' (run/MODE, default): after step 1 go straight to step 4 at leo_return, then bind FDIR to the spent stage;",
                f"   copy the pod only after {WEAR_OBS_TICKS} ticks of observed wear <= {WEAR_MAX_PER_TICK * 100:.2f}%/tick. mode 'tug': steps 2-3 below.",
-               f"pods authorised (signoffs/MAX_PODS): {max_pods()}   tankers needed (learned): {s.get('needed')}",
+               f"revenue pods (including pending): {self.revenue_pod_count()} / {max_pods()} authorised   tankers needed (learned): {s.get('needed')}",
                "playbook per pod:",
                "  0. upload flight/site programs, register blueprint uav_pod_a (free)",
                f"  1. flight 0: build kit (~${POD_EST_COST:,.0f}) + lifter if none on pad (~$115-190k), buy propellant (~$106k), "

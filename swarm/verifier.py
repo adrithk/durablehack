@@ -180,6 +180,14 @@ def verify(proposal, world, store) -> Verdict:
 def _gates(tag, a, world, store, source=None):
     r, k = [], a["kind"]
     reg = world.registry
+    if k == "bind_site_autonomy":
+        name = config.DUTY_TRIAL_PROGRAM
+        pid = (reg["programs"].get(name) or {}).get("id")
+        trial = store.get("duty_trial") or {}
+        if a.get("program_id") in (name, pid, trial.get("program")):
+            if not (source == "mission" and pid and a.get("program_id") == pid == trial.get("program")
+                    and a.get("assembly_id") == trial.get("target")):
+                r.append(f"{tag}: duty trial restricted to its single registered pod")
     if k in ("upload_flight_software", "upload_site_autonomy"):
         entry = "step" if k == "upload_flight_software" else "step_site"
         for v in lint_source(a.get("source") or "", entry):

@@ -17,6 +17,7 @@ COMPANY_ID = "co-38275"
 HOME_PAD = "earth_wenchang"
 MATCH_END_TICK = 10080
 START_NEV = 4_159_271.0
+DUTY_TRIAL_PROGRAM = "uav_pod_b_trial_v3"
 
 # --- verifier caps (USD) ---
 CAP_PER_PROPOSAL = 50_000.0          # above this needs signoffs/BIG_SPEND
@@ -41,7 +42,7 @@ FREE_GET_PREFIXES = (
     "/v1/market/orderbook", "/v1/rfps", "/v1/p2p/listings", "/v1/p2p/contracts",
     "/v1/leaderboard", "/v1/comms", "/v1/event", "/v1/health",
 )
-METERED_GET = "/v1/company/telemetry"   # compact only; tick-rate-limited in api.py
+METERED_GET = "/v1/company/telemetry"   # tick-rate-limited in api.py
 TELEMETRY_MIN_TICK_GAP = 24             # <= 1 compact pull / 24 ticks (free quota is 2 / 16)
 
 

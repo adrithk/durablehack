@@ -47,7 +47,8 @@ including the roughly 700 ticks we spent below the do-nothing baseline.
 | `swarm/status.py` | Read-only status report from the local DB (no network, no token). |
 | `swarm/lock.py` | Exclusive file lock so only one process acts on the team token. |
 | `flight_sw/ascent_v1.py`, `flight_sw/rtls_v1.py` | Ascent guidance and stage-1 return-to-launch-site programs (`def step(telem, mem)`). |
-| `site_sw/pod_fdir_v2.py` | Site autonomy (`def step_site(telem, mem)`) bound to every pod and spent stage: thermal, battery, SEU and conjunction handling. |
+| `site_sw/pod_fdir_v2.py` | Default autonomy for new pods and spent stages. Handles thermal limits, battery, SEUs and conjunctions. |
+| `swarm/duty.py`, `site_sw/pod_fdir_v3.py` | Optional single-pod trial for running on loop B while loop A is isolated. |
 | `tools/teststand.py` | One-shot paid qualification run (flight $2,000, autonomy $750). Never retries. Records a pass in the registry. |
 | `tools/fetch_free.py` | Pulls free endpoints into `research/`. |
 | `research/R1..R6_*.md` | Pre-flight research and an adversarial verdict memo. |
@@ -107,7 +108,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | `signoffs/LIVE` | Executor may POST | present |
 | `signoffs/LAUNCH_GO` | Earth launches allowed | present |
 | `signoffs/BIG_SPEND` | Max dollars per proposal | 260000 |
-| `signoffs/MAX_PODS` | Max pods the playbook may build (default 1) | 40 |
+| `signoffs/MAX_PODS` | Revenue pod slots, including pending kits. Support flights and lost pods do not occupy slots. | 40 |
+| `signoffs/DUTY_CANARY` | Assembly ID of the one earning pod approved for the loop B trial | Optional |
 | `signoffs/LEO_OK` | Permit deploying in `leo_return` under the debris limits above | present |
 | `run/MODE` | `leo` or `tug` | `leo`, later `tug` |
 
@@ -118,10 +120,25 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 - Delete `signoffs/LIVE` - back to dry-run without stopping.
 - `touch run/RESUME` - clear a mission hold after a human has checked the state.
 
+### Resupply and single-pod duty trial
+
+Resupply starts between missions. The daemon confirms the fuel purchase before ordering spares.
+It records each purchased commodity so a restart or partial fill does not cause a second purchase.
+Mission IDs continue increasing independently of the number of active revenue pods.
+
+The live daemon reads `run/DUTY_SAMPLE` for a one-time telemetry request per phase
+(`before`, `check`, `after`, `followup`), at least 33 ticks apart. The `check` sample must show
+the signed pod using loop B under v2. The daemon pins its ID and source hash in `duty_trial`,
+waits for the upload receipt, then binds the new program to that pod only.
+With stable pressure, temperature, health and power, the trial moves from 55% to 65% after
+four stable readings and to 75% after 24. A loss of margin resets the ramp.
+Duty goes to zero above 325 K. Removing `signoffs/DUTY_CANARY` requests the previous program
+at the next eligible idle contact. Verify the restore receipt in the journal.
+
 ## Tests
 
 ```
-.venv/bin/python -m pytest -q tests      # 25 passed in under 2 s, fully offline (fake API, temp dirs)
+.venv/bin/python -m pytest -q tests      # offline with a fake API and temporary directories
 ```
 
 `tests/test_core.py` covers the linter, verifier gates, spend caps, executor dry/live/receipt/timeout paths, ingestor

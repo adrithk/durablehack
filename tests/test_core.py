@@ -50,6 +50,112 @@ def test_lint_rejects_vm_violations():
     assert lint_source("x" * 30000, "step")
 
 
+def test_duty_sample_is_bounded_and_restart_safe(env, monkeypatch):
+    from swarm.api import Api
+    st, _, _ = env
+    api = Api.__new__(Api)
+    calls = []
+    def read(method, path, retry_safe, params):
+        calls.append((method, path, retry_safe, params))
+        return {"assemblies": [{"id": "a"}]}
+    monkeypatch.setattr(api, "_req", read)
+    for tick, label in [(100, "before"), (110, "after"), (134, "before"), (135, "other"), (136, "after")]:
+        api.sample_duty(st, tick, label)
+    assert calls == [("GET", "/v1/company/telemetry", False, {"compact": 0})]*2
+    assert st.snap_tick("duty_before") == 100 and st.snap_tick("duty_after") == 136
+    assert st.snap("duty_after") == {"a": {"id": "a"}}
+
+
+def test_duty_ramp_and_fallback(monkeypatch):
+    from site_sw import pod_fdir_v3 as controller
+    from swarm.duty import SOURCE
+    assert not lint_source(SOURCE.read_text(), "step_site")
+    monkeypatch.setattr(controller, "clamp", lambda v, lo, hi: min(hi, max(lo, v)), raising=False)
+    t = dict(loop_a_kpa=200, loop_b_kpa=240, health=0.98, solar_flux=1, bus_temp_k=292,
+             battery_cap_kwh=150, battery_kwh=150, last_power_ratio=1, last_thermal_ratio=1,
+             has_active_fault=False, collision_risk_pct=100)
+    mem = {}
+    run = [controller.step_site(t, mem) for _ in range(25)]
+    assert [c["duty_cycle"] for c in run] == [0.55]*4 + [0.65]*20 + [0.75]
+    assert all(c["coolant_loop"] == "loop_b" and c["evade_conjunction"] and not c["cryocooler_kw"] for c in run)
+    for case, limit in [
+            ({"loop_b_kpa": 237}, .55), ({"loop_a_kpa": None}, .55),
+            ({"health": .89}, .55), ({"health": None}, .55), ({"battery_kwh": 100}, .55),
+            ({"last_power_ratio": .94}, .55), ({"last_thermal_ratio": None}, .55),
+            ({"bus_temp_k": 310}, .55), ({"bus_temp_k": 325.1}, 0),
+            ({"has_active_fault": True}, .55), ({"sel_latched": True}, 0),
+            ({"flare_active": True}, .1), ({"solar_flux": 0}, 0),
+            ({"loop_a_kpa": 240, "loop_b_kpa": 200}, .55), ({"loop_a_kpa": 240}, 1),
+            ({"loop_a_kpa": 240, "bus_temp_k": 326}, 0), ({"loop_a_kpa": 0, "loop_b_kpa": 0}, 0)]:
+        saved = mem.copy()
+        cmd = controller.step_site(dict(t, **case), saved)
+        assert cmd["duty_cycle"] == limit and saved["stable_b"] == 0, case
+        assert controller.step_site(t, saved)["duty_cycle"] == .55
+
+
+@pytest.mark.parametrize("rollback", ["hot", "removed", "changed"])
+def test_duty_bound_only_on_one_signed_pod_after_receipt(env, rollback):
+    from swarm import duty
+    st, w, tmp = env
+    flag = tmp / "DUTY_CANARY"
+    (tmp / "LIVE").write_text("go")
+    w.reg_put("programs", duty.SITE_PROG[0], {"id": "edge-old"})
+    st.set("mission", {"step": "launch", "pods": {"1": {"asm": "asm-1", "kit": "uav_kit_1", "status": "earning"}}})
+    original = st.get("mission")
+    pod = dict(assembly_id="asm-1", node_id=duty.LEO, link_tier="high_gain_pass", label="uav_kit_1",
+               bus_temp_k=293, health=.97, power_ratio=1, has_fault=False)
+    def pulse():
+        st.add_packets(0, [{"seq": st.get("last_seq") + 1, "tick": 2300, "kind": "telemetry_pulse",
+                            "data": {"assemblies": [pod, dict(pod, assembly_id="asm-2", label="uav_kit_2")]}}])
+    def confirm(ex, **data):
+        st.add_packets(0, [{"seq": st.get("last_seq") + 1, "tick": 2300, "kind": "action_receipt",
+                            "data": dict(data, ok=True, summary="ok")}])
+        assert ex.reconcile()["status"] == "confirmed"
+    pulse()
+    st.snap_put("duty_check", 2299, {"asm-1": dict(label=pod["label"], site_autonomy_program_id="edge-old",
+                                                   hardware=dict(coolant_loop_cmd=2, loop_b_kpa=240))})
+    assert duty.proposal(w) is None
+    flag.write_text("asm-1")
+    st.snap_put("whoami", 2300, dict(tick=2300, company_id="other"))
+    assert duty.proposal(w) is None
+    st.snap_put("whoami", 2300, dict(tick=2300, company_id=config.COMPANY_ID))
+    api = FakeApi()
+    ex = executor.Executor(api, st, w, live_flag=True)
+    upload = duty.proposal(w)
+    assert upload["actions"][0]["kind"] == "upload_site_autonomy"
+    assert ex.submit(upload)[0] == "queued" and duty.proposal(w) is None
+    confirm(ex, created_id="edge-new")
+    assert duty.proposal(w) is None
+    assert st.get("duty_trial")["program"] == "edge-new"
+    w = World(st)
+    pod["has_fault"] = True
+    pulse()
+    assert duty.proposal(w) is None
+    pod["has_fault"] = False
+    pulse()
+    bind = duty.proposal(w)
+    assert bind["actions"] == [dict(kind="bind_site_autonomy", assembly_id="asm-1", program_id="edge-new")]
+    for pid in ["edge-new", duty.TRIAL]:
+        wrong = dict(bind, actions=[dict(bind["actions"][0], assembly_id="asm-2", program_id=pid)])
+        assert not verifier.verify(wrong, w, st).ok
+    assert ex.submit(bind)[0] == "queued"
+    confirm(ex)
+    assert duty.proposal(w) is None
+    if rollback == "removed":
+        flag.unlink()
+    elif rollback == "changed":
+        flag.write_text("asm-2")
+    else:
+        pod["bus_temp_k"] = 325.1
+        pulse()
+    restore = duty.proposal(w)
+    assert restore["actions"] == [dict(kind="bind_site_autonomy", assembly_id="asm-1", program_id="edge-old")]
+    assert ex.submit(restore)[0] == "queued"
+    confirm(ex)
+    flag.write_text("asm-1")
+    assert duty.proposal(w) is None and len(api.posts) == 3 and st.get("mission") == original
+
+
 @pytest.mark.parametrize("f,e", [("flight_sw/ascent_v1.py", "step"), ("flight_sw/rtls_v1.py", "step"), ("site_sw/tc_pod_v1.py", "step_site")])
 def test_lint_accepts_known_good(f, e):
     assert lint_source((ROOT / f).read_text(), e) == []
