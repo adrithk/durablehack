@@ -6,7 +6,7 @@ without a human in the loop. A deterministic playbook does the flying; an LLM sw
 deterministic verifier sits between every proposer and the one component allowed to POST.
 
 Score is Net Economic Value (NEV) at tick 10080. This README includes an honest account of how the match went,
-including the part where we ended up below the do-nothing baseline.
+including the roughly 700 ticks we spent below the do-nothing baseline.
 
 ## Architecture
 
@@ -129,39 +129,101 @@ dedup and epoch reset, and the sales desk. `tests/test_mission.py` runs whole ca
 MEO success, GEO fallback, holds, restart idempotency, LEO mode with and without signoff, the wear gate, and the
 scrap exception. The tests read `research/v1_catalog.json`.
 
+## Side reviewer (`swarm/reviewer.py`)
+
+An independent, read-only analyst that looks at what the daemon has actually done and suggests changes.
+
+```
+.venv/bin/python -m swarm.reviewer              # one review now
+.venv/bin/python -m swarm.reviewer --every 300  # one review every 300 ticks until run/STOP_REVIEWER exists
+```
+
+- It never touches the team token, never posts actions and never writes control files.
+- It opens the local DB read-only and builds an evidence pack of measured numbers (fleet and cash series, journal
+  totals by kind and status, failure reasons, repair and scrap receipts, node debris, prices, the daemon's constants).
+- It asks the model, at maximum reasoning effort, for changes. Every suggestion must cite numbers from the pack, state
+  its assumptions, show the arithmetic for its expected NEV effect, name the downside and give a check that would
+  refute it. "Change nothing" is an allowed finding.
+- Output goes to `run/review/` (the pack is `pack_t<tick>.json`). A human or the supervising engineer decides what to
+  apply; the reviewer cannot act.
+- Its LLM cost is charged to the same budget ledger as the daemon's advisory panel. One review had run by tick 3940
+  (pack at tick 3692, $1.17).
+
 ## What actually happened in the match
 
-Written at tick 2703 of 10080, from `run/live.out`, `run/daemon.log` and the local DB. The match was still running, so
-final numbers will differ.
+Written at tick 3940 of 10080, from the local DB (telemetry pulses, event packets, the action journal, the
+`nev`/`cash`/`rev` series), `run/live.out` and `run/review/pack_t3692.json`. The match was still running, so final
+numbers will differ. The DB keeps only the latest catalog snapshot, so there is no debris history: debris tonnages for
+past ticks below are inferred from measured health loss using the wear law in `research/S1_wear_law.md`
+(loss per tick about 5.5e-5 + 2.2e-4 x debris tonnes) and are marked as such.
+
+### State at tick 3940
+
+| Item | Value |
+|---|---|
+| NEV | $5,303,381 (start value $4,159,271, so +$1.14M; peak $5,686,103 at tick 3883; low $2,141,104 at tick 2747) |
+| Cash | $380,586, no debt |
+| Cumulative revenue | $11,589,161 (at tick 3936: compute $6,863,605, beamed power $4,696,395) |
+| Revenue rate | about $9,700 per tick over the last 20 ticks, $10,600 per tick over the last 200 |
+| Pods | 23 earning, all at `leo_return`, health 0.90 to 0.92 (tick 3936). 24 pod kits deployed in total; one was lost at `meo_ring`. Pod 8 never deployed (rolled back by the server) |
+| Other hardware | 1 repair tender, 6 spent stages (health 0.78 to 0.98), and pod kit 30 in orbit but not yet deployed |
+| `leo_return` | 6.94 t debris, 89.8 % collision risk (catalog at tick 3923); the debris gate is refusing the pod 30 deploy |
+| Leaderboard | rank 6 of 78 (snapshot at tick 3914) |
+| Mode and caps | `run/MODE` = `leo`, `signoffs/MAX_PODS` = 40, `signoffs/BIG_SPEND` = 400000 |
+
+### Timeline
 
 | Tick | Event |
 |---|---|
 | 2389-2442 | Two dry-run sessions. First swarm round: four workers, zero proposals; the commander said to deploy only at `meo_ring` and treat all LEO as transit only. Paid test-stand runs had already cost $4,750 (NEV against the start value). |
 | 2474 | Went live. NEV $4,154,521, cash $3,995,250. |
 | 2482 | First launch: 173.9 x 239.3 km orbit, 12.9 t payload, booster recovered. Pod 1 earning by tick 2489. |
-| 2485-2589 | Seven pods deployed at `leo_return`, about one every 15 to 30 ticks. Seven launches, seven orbits, seven booster recoveries. |
-| 2594 | Cash $1,483,447, NEV $3,460,763, cumulative revenue $607,840. Revenue peaked near $9,400 per tick (ticks 2574-2594). |
-| 2600-2656 | Debris in `leo_return` rose sharply and pod health fell from 1.0 to about 0.55 by tick 2689. Revenue slowed to between $4,100 and $5,000 per tick. NEV $2,990,286 at tick 2656; rank 54 of 66 on the leaderboard at tick 2654. |
-| 2656-2690 | Switched to `tug` mode for pod 8: kit launch plus three tankers. The server quoted 33 to 47 t of LOX for the MEO transfer; we had 22.8 t after two tankers. Tank-to-tank transfer moved only 1.63 t and 0.83 t. NEV low point $2,221,015. |
-| ~2690-2697 | Stream reset. Pod 8's tug and tankers vanished from telemetry, cash rose by about $1.5M and the next lifter builds repeated the exact prices already paid for pod 8 ($140,750, $145,286, $149,822). We read this as a server-side rollback to about tick 2656; the cause is unverified. The daemon was restarted with a resync step, marked pod 8 abandoned and started pod 9. |
-| 2703 | NEV $2,842,191, cash $1,486,127, cumulative revenue $1,098,507 (compute $726,222, beamed power $372,284). Seven pods alive at health 0.53-0.54, seven spent stages at 0.47-0.51. |
+| 2485-2589 | Seven pods deployed at `leo_return`, about one every 15 to 30 ticks. Seven launches, seven orbits, seven booster recoveries. Revenue reached $9,727 per tick at tick 2592. |
+| 2590-2690 | First debris spike at `leo_return`. Pod 1 health went 0.96 (tick 2590) to 0.76 (2610) to 0.54 (2690); peak loss about 1 % per tick. Revenue fell to about $4,100 per tick. NEV $2,991,494 at tick 2651. `research/S1_wear_law.md` fits the peak at 64 t; the cause is unknown. |
+| 2656-2690 | Switched to `tug` mode for pod 8: kit launch plus three tankers. The server quoted 33 to 47 t of LOX for the MEO transfer; we had 22.8 t after two tankers. Tank-to-tank transfer moved only 1.63 t and 0.83 t. |
+| ~2690-2697 | Server rollback. The stream reset, pod 8's tug and tankers vanished from telemetry, cash rose by about $1.5M and the next lifter builds repeated the exact prices already paid for pod 8 ($140,750, $145,286, $149,822). We read this as a rollback to about tick 2656; the cause is unverified. The daemon was restarted with a resync step, marked pod 8 abandoned and started pod 9. |
+| 2701-2749 | Pod 9 by the tug route: one kit launch and four tanker launches (ticks 2712, 2723, 2732, 2741), arrival at `meo_ring` at tick 2747, earning from about tick 2749. Cost about $1.75M (S1 note, receipts for ticks 2697-2748). Cash fell to $285,988 and NEV to its match low of $2,141,104 at tick 2747. |
+| 2749-2940 | Eight pods: seven in LEO stuck at health 0.53 and one in MEO at 0.99 to 1.0. Revenue $4,200 to $5,500 per tick. Six spent stages at `leo_return` were scrapped (ticks 2819-2947, 6.3 t of structural_parts each). The first repair attempts failed 7 times because no robotic capability was co-located. |
+| 2941-2986 | Back to `leo` mode with a repair tender. Tender (8.3 t kit, $89,300) launched at tick 2946 and deployed at 2948. A supply flight carrying 2 t of avionics arrived at tick 2982. First successful repairs at ticks 2985-2986 (+24 % each); mean pod health went from 0.59 (tick 2946) to 0.93 (tick 3005) and revenue to $9,567 per tick. |
+| 2935-3087 | The MEO pod was lost to debris. Its health was 0.99 at tick 2922, then fell about 0.6 % per tick (0.72 at 2980, 0.33 at 3040, 0.06 at 3082), which the wear law reads as roughly 26 t of debris at `meo_ring` (inferred). Thermal runaway at tick 3084 (395.3 K), then it shattered at tick 3087 and added 9.2 t of debris. The tender could not reach it. `meo_ring` showed 49 t and 100 % risk at tick 3923. |
+| 3025-3439 | Replication in LEO: pods 12 to 21 deployed, one launch each, so 17 pods by tick 3457. Fleet-wide repairs at ticks 3279-3326 (+11 to 12 % each) after a small dip. Revenue $10,000 to $12,500 per tick. NEV passed the start value near tick 3200 ($4,263,144) and reached $5,191,374 at tick 3427. |
+| 3430-3645 | Second debris spike at `leo_return`. Pod 17 health went 0.97 (tick 3430) to 0.65 (3540) to 0.32 (3640). Loss was about 0.3 % per tick in ticks 3440-3540 (about 13 t, inferred) and 0.55 % per tick in ticks 3580-3600 (about 21 to 25 t, inferred). Mean pod health reached 0.54 at tick 3594, the weakest pod 0.29 at tick 3634. Revenue fell to $4,342 per tick and NEV to $3,202,202 at tick 3611. |
+| 3546-3653 | How it was survived. Repairs need structural_parts and avionics in the node inventory, and both ran out: 123 repair attempts had failed by tick 3692, nearly all for missing parts or avionics. The playbook took parts out of our own spent stages: 17 stages scrapped in ticks 3546-3652, 3.2 to 6.7 t of structural_parts each from the worn ones and 12.9 and 13.8 t from two at near-full health. Two spares flights (6 t avionics + 7.5 t structural_parts each, about $214,000 of cargo per flight) reached orbit at ticks 3611 and 3641. By tick 3653 mean pod health was 0.976 and all 17 pods were alive. Stages in orbit went from 17 to 2. |
+| 3653-3722 | Recovery. Revenue back to $12,762 per tick at tick 3673; cash rebuilt from $774,125 to $1,618,038 (tick 3723). Replication waited for the debris to decay (7.2 t at tick 3692). |
+| 3723-3922 | Replication resumed: pods 24 to 27 deployed at ticks 3730-3777, pods 28 and 29 at ticks 3890 and 3912, pod 30 launched at tick 3922. Two smaller debris episodes (pod health 0.97 to 0.89 around ticks 3790-3812 and 0.97 to 0.90 around 3825-3860) were repaired the same way: three more stages scrapped (ticks 3813, 3819, 3877) and about 25 repairs. NEV peaked at $5,686,103 at tick 3883. |
+| 3885-3940 | Another episode in progress. Pod health fell from 0.99 to 0.90 in 50 ticks (about 8 t inferred; the catalog read 6.94 t at tick 3923). The verifier rejected the pod 30 deploy at tick 3925 on the debris gate; the kit is waiting in orbit. |
 
-### Honest assessment
+Journal totals to tick 3925: 481 proposals (330 confirmed, 148 failed, 2 rejected, 1 unconfirmed); 37 Earth launches,
+all reached orbit; 25 kit deploys (24 pods and the tender); 49 confirmed repairs and 126 failed ones; 27 stages scrapped. Receipts show
+$10.83M paid for builds and $5.83M for propellant and spares. That is about $1.45M more than the cash balance implies
+(start cash + revenue - cash on hand = $15.2M), which matches the pod 8 spending the rollback gave back.
 
-- At tick 2703 we were about $1.3M below the NEV we started with. Doing nothing would have scored higher at that point.
-- Our own research (`research/R3_revenue_model.md`, `R6_verdict.md`) and the swarm commander both said not to deploy in
-  LEO. We overrode that with `signoffs/LEO_OK` because the one-launch pipeline was proven and paid back fast on paper.
-  The verifier's LEO limits (4 t debris, 40 % risk) and the wear gate measured the shell before the debris arrived.
-- Observed wear was 0.22 to 0.44 % health per tick (pod 1 and pod 7, deploy to tick 2689), two to four times the
-  0.12 % limit the playbook uses.
-- Net cash spent was about $3.6M (start cash plus revenue minus cash at tick 2703) for $1.1M of revenue so far.
-- Our buying moved prices against us. Journal receipts show pad LOX going from $154/t (tick 2478) to $314/t (tick 2683)
-  and each lifter rebuild costing $4,536 more than the last ($113,534 at tick 2505, $151,334 at tick 2682).
-- `orbital_compute` saturation reached 2.07 with the clearing price at $264, so the compute half of each pod earned less
-  than modelled.
-- The LLM swarm cost $0.67 across 10 calls and originated no executed action. Every journal row came from the
-  deterministic playbook. The second swarm round appears to have been lost to a daemon restart.
-- The daemon was stopped and restarted five times during the live window for code changes. State, idempotency keys and
-  the campaign position survived each restart through SQLite.
-- Not verified here: the exact debris tonnage history (the DB keeps only the latest catalog snapshot), and whether pods
-  survive to tick 10080.
+### What went wrong
+
+- We spent about 700 ticks (roughly 2480 to 3200) below the NEV we started with, $2.0M below at the worst point (tick
+  2747). Our own research (`research/R3_revenue_model.md`, `R6_verdict.md`) and the swarm commander both said not to
+  deploy in LEO; we overrode that with `signoffs/LEO_OK`. The seven first pods lost 45 % of their health within 100
+  ticks of the seventh deploy.
+- The MEO detour lost money. Pod 8's tug campaign was erased by the rollback, and pod 9 cost about $1.75M for five
+  launches, earned for about 335 ticks (at most about $0.74M at the S1 estimate of $2.2k per tick, less as health fell;
+  inferred) and was then destroyed. Nothing in the playbook could repair or move it.
+- Repair capability came late. The first pods ran at health 0.53 for about 300 ticks (2690 to 2985) because there was
+  no tender in orbit, and the first repair attempts failed for that reason.
+- The second spike caught the node without spares. 126 repair proposals failed over the match. Recovery took about
+  100 ticks (3546 to 3653) and consumed 17 stages that NEV had been valuing at up to about $158k x health each.
+  Revenue for ticks 3500-3653 averaged about $6,800 per tick against about $10,000 before.
+- The site is still exposed. `leo_return` has had six debris episodes in 1,450 ticks, two of them large, the debris
+  gate has been open and shut repeatedly, and the stage stock that paid for the last repairs is now only 6. The daemon
+  will run unattended from about tick 5700.
+- Revenue per pod is falling. 17 pods earned $12,762 per tick at tick 3673; 23 pods earn about $9,700 now. The compute
+  clearing price is $111.5 at saturation 7.0 and beamed energy $218.9 at saturation 1.84 (tick 3926), against $264
+  and 2.07 for compute at tick 2703. Each new pod pays back more slowly than the last.
+- Our buying moves pad prices. LOX went from $154/t (tick 2478) to $316/t (tick 2739) during back-to-back launches
+  and sits at $200 to $255/t in the current campaign; each lifter now costs $151,334 against $113,534 at tick 2505.
+- The LLM swarm cost $4.64 over 28 calls (including one reviewer call) and originated no executed action. Its one
+  journalled proposal, a `deploy_kit`, was rejected by the verifier because only the playbook may propose that kind.
+- The daemon was started 17 times in the live window (16 stops via `run/STOP`) for code changes while flying. State,
+  idempotency keys and the campaign position survived each restart through SQLite, but the playbook that survived the
+  second spike was written during the match, not before it.
+- Not verified here: the cause of any debris episode (the stream carries only our own events), the debris tonnage
+  history, the rollback's cause, and whether the pods survive to tick 10080.
