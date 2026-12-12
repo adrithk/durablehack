@@ -362,6 +362,7 @@ def test_parts_starved_repair_salvages_a_stage_and_requests_spares(tmp_path, mon
     assert verifier.verify(hk, ms.world, st).ok
     del srv.asm[stages[1]]
     srv.step()
+    st.snap_put("catalog", srv.tick, CAT)   # the fake campaign has no periodic refresh
     hk = ms._housekeeping()
     assert hk["actions"][0]["kind"] == "repair_assembly"            # one stage per observed shortage, then repairs resume
     assert (tmp_path / "SUPPLY").exists() and ms.s["supply_tick"]   # avionics only comes from Earth
@@ -441,3 +442,64 @@ def test_supply_two_batches_restart_and_partial_receipt(tmp_path, monkeypatch):
     assert retry["actions"] == spares["actions"][1:]
     receipt(retry, [True])
     assert ms.s["step"] == "fuel"
+
+
+def test_supply_debris_gate_waits_without_rebuying(tmp_path, monkeypatch):
+    from swarm import verifier
+    ms, srv, _, st = run_campaign(tmp_path, monkeypatch, max_ticks=1)
+    cat = ms.world.catalog()
+    leo = next(n for n in cat["nodes"] if n["id"] == M.LEO)
+    def debris(value, age=0):
+        leo["orbital_debris_t"] = value
+        st.snap_put("catalog", srv.tick-age, cat)
+    ms.s.update(step="next", f=0, wait_until=0)
+    ms.pod()["status"] = "earning"
+    flag = tmp_path / "SUPPLY"
+    flag.write_text("request")
+    debris(10.1)
+    assert ms.next_proposal() is None and flag.exists() and ms.s["pod"] == 1
+    debris(10)
+    assert ms.next_proposal() and not flag.exists() and ms.pod()["kind"] == "supply"
+    ms.s.update(step="buy", bought=list(M.BUY))
+    for value, age in [(12, 0), (None, 0), (1, 41)]:
+        debris(value, age)
+        assert ms.next_proposal() is None and ms.s["bought"] == list(M.BUY)
+    debris(9)
+    assert {a["commodity"] for a in ms.next_proposal()["actions"]} == set(M.SUPPLY_CARGO)
+    ms.s.update(step="launch", bought=list(M.BUY) + list(M.SUPPLY_CARGO))
+    ms.world.reg_put("notes", "flight_sw_bound", True)
+    proposal = ms.next_proposal()
+    assert verifier.verify(proposal, ms.world, st).ok
+    debris(10.01)
+    assert not verifier.verify(proposal, ms.world, st).ok
+    assert ms.next_proposal() is None and ms.s["step"] == "launch"
+    debris(10)
+    assert ms.next_proposal()["actions"] == proposal["actions"]
+
+
+def test_capped_parts_recovery_and_repair_priority(tmp_path, monkeypatch):
+    ms, srv, _, st = run_campaign(tmp_path, monkeypatch, max_ticks=1)
+    M.REPAIR_ENABLED_FILE.write_text("repair")
+    (tmp_path / "RECOVERY").write_text("6 2700")
+    ms.s.update(step="next", pod=7, parts_short=srv.tick, wait_until=0)
+    for i, health in enumerate([.42, .25, .1, 0, .05], 1):
+        aid = f"asm-{i}"
+        srv.asm[aid] = dict(health=health, node_id=M.LEO, in_transit=False)
+        ms.s["pods"][str(i)] = dict(asm=aid, status="earning")
+    for i in [6, 7]:
+        ms.s["pods"][str(i)] = dict(kind="supply", status="supply")
+    srv.step()
+    assert ms._recovery_due()
+    srv.cash = 1199999
+    srv.step()
+    assert not ms._recovery_due()
+    srv.cash = 1500000
+    srv.step()
+    assert ms._recovery_due()
+    ms._st_next()
+    assert ms.s["pod"] == 8 and ms.pod()["kind"] == "supply"
+    ms.pod()["status"] = "supply"
+    assert not ms._recovery_due()
+    ms.s["parts_short"] = None
+    prop = ms._housekeeping()
+    assert [a["assembly_id"] for a in prop["actions"]] == ["asm-3", "asm-2", "asm-1"]

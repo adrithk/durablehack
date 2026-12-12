@@ -71,8 +71,8 @@ come from the playbook. The commander's `mission_advice` is stored, and `abort` 
 ## Safety rails
 
 - Dry-run by default. Live needs both the `--live` flag and the file `signoffs/LIVE`.
-- Allowlist of 24 action kinds, explicit denylist (scrap, repack, delete, draw credit, transfers, market orders, RFP
-  bids and others). One exception: the mission may scrap its own registered spent stage off Earth.
+- The mission may scrap its own registered spent stages off Earth and individually approved zero-health pod wrecks.
+  Other scrap requests are denied.
 - Every id in an action must already be known (stream, catalog or our registry); placeholder-looking strings are rejected.
 - Spend caps: $50k per proposal unless `signoffs/BIG_SPEND` holds a higher number; $150k per tick; $1.6M before first
   revenue; all spending stops if NEV falls under 45 % of the start value; never more than cash on hand.
@@ -111,6 +111,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 | `signoffs/MAX_PODS` | Revenue pod slots, including pending kits. Support flights and lost pods do not occupy slots. | 40 |
 | `signoffs/DUTY_CANARY` | Assembly ID of the one earning pod approved for the loop B trial | Optional |
 | `signoffs/DUTY_ROLLOUT` | Exact program ID approved for gradual expansion following a successful trial | Optional |
+| `signoffs/RECOVERY` | First eligible supply mission number and expiry tick, separated by a space | Optional |
+| `signoffs/WRECKS` | Individual pod assembly IDs approved for salvage, separated by whitespace | Optional |
 | `signoffs/LEO_OK` | Permit deploying in `leo_return` under the debris limits above | present |
 | `run/MODE` | `leo` or `tug` | `leo`, later `tug` |
 
@@ -126,6 +128,19 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 Resupply starts between missions. The daemon confirms the fuel purchase before ordering spares.
 It records each purchased commodity so a restart or partial fill does not cause a second purchase.
 Mission IDs continue increasing independently of the number of active revenue pods.
+
+Spare flights require a catalog reading no more than 40 ticks old and at most 10 tonnes of debris at
+`leo_return`. If debris rises before launch, the daemon retains paid inventory and the current step.
+Already launched vehicles continue through arrival. The verifier independently checks the launch limit.
+
+Signed recovery allows at most three supply missions in its window, counting manual requests.
+It requires at least $1.2M in cash, a recent parts or avionics shortage, no remaining stage to salvage
+and at least three repairable earning pods below 80% health. The normal avionics schedule resumes
+after the window expires. Repair attempts skip assemblies at or below 5% health.
+
+Wreck salvage requires three consecutive zero-health, zero-power readings for an approved pod with
+the expected ID and label. The daemon confirms each receipt before proceeding. For the first live
+trial, list only one ID and inspect the result before adding further IDs.
 
 The live daemon reads `run/DUTY_SAMPLE` for a one-time telemetry request per phase
 (`before`, `check`, `after`, `followup`), at least 33 ticks apart. The `check` sample must show

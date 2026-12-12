@@ -398,3 +398,23 @@ def test_rolling_observation_quota(env, monkeypatch):
         api.sample_duty(st, tick, "rollout")
     assert len(calls) == 2 and st.snap_tick("duty_rollout") == 41
     assert st.snap_tick("duty_previous") == 1
+
+
+def test_only_signed_zero_health_pods_after_three_pulses(env):
+    from swarm import salvage
+    st, w, tmp = env
+    st.snap_put("whoami", 2300, dict(company_id=config.COMPANY_ID, tick=2300))
+    st.set("mission", dict(pods={"1": dict(asm="asm-1", kit="uav_kit_1", status="earning")}))
+    prop = dict(P(dict(kind="scrap_assembly", assembly_id="asm-1"), pid="hk-wreck-asm-1"), source="mission")
+    for tick in range(2301, 2305):
+        st.set("current_tick", tick)
+        pod = dict(assembly_id="asm-1", label="uav_kit_1", node_id="leo_return", in_transit=False,
+                   link_tier="high_gain_pass", health=.01 if tick == 2301 else 0, power_ratio=0)
+        st.add_packets(0, [dict(seq=tick, tick=tick, kind="telemetry_pulse", data=dict(assemblies=[pod]))])
+        assert verifier.verify(prop, w, st).ok == (tick == 2304)
+        if tick == 2301:
+            (tmp / "WRECKS").write_text("asm-1")
+    assert salvage.next_wreck(w) == "asm-1" and verifier.verify(prop, w, st).ok
+    assert not verifier.verify(dict(prop, actions=prop["actions"]*2), w, st).ok
+    st.journal_add("uav-hk-wreck-asm-1-x", tick, "mission", prop["actions"], 0, "failed", 0)
+    assert salvage.next_wreck(w) is None

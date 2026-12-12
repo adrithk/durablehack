@@ -70,6 +70,13 @@ def max_pods():
         return 1
 
 
+def supply_clear(world):
+    """Only start or advance an Earth-side spares flight with a recent LEO reading."""
+    debris = (world.nodes().get(LEO) or {}).get("orbital_debris_t")
+    return (0 <= world.tick - world.store.snap_tick("catalog") <= 40
+            and isinstance(debris, (int, float)) and 0 <= debris <= config.SUPPLY_MAX_DEBRIS_T)
+
+
 class Mission:
     def __init__(self, store, world):
         self.store, self.world = store, world
@@ -169,6 +176,11 @@ class Mission:
             return self._housekeeping()
         for _ in range(6):                                 # a step may hand over to the next one without an action
             step = s["step"]
+            if (step in ("lifter", "buy", "fuel", "launch") and self.pod().get("kind") == "supply"
+                    and not supply_clear(self.world)):
+                s["waiting"] = "spares paused until fresh leo_return debris <= 10 t"
+                self._save()
+                return self._housekeeping()
             acts = getattr(self, "_st_" + step)()
             if acts or s["step"] == step or s.get("hold") or tick < s.get("wait_until", 0):
                 break
@@ -217,21 +229,39 @@ class Mission:
                     self._save()
                     return {"id": f"hk-scrap-{sid}-{tick}", "source": "mission", "actions": [{"kind": "scrap_assembly", "assembly_id": sid}],
                             "rationale": f"pod repairs starved of structural_parts: salvage spent stage {sid} (health {h})"}
-            sick = [x for x in pods if x in asm and asm[x].get("health") is not None and float(asm[x]["health"]) < 0.8]
-            if self.s.get("avio_short") and tick - self.s.get("supply_tick", -9999) >= SUPPLY_EVERY_TICKS and len(sick) >= SUPPLY_MIN_SICK \
-                    and config.MATCH_END_TICK - tick >= SUPPLY_MIN_TICKS_LEFT:
+            pods = [x for x in pods if x in asm and (asm[x].get("health") or 0) > .05]
+            sick = [x for x in pods if float(asm[x]["health"]) < 0.8]
+            if (not self._recovery_window() and self.s.get("avio_short") and supply_clear(self.world)
+                    and tick - self.s.get("supply_tick", -9999) >= SUPPLY_EVERY_TICKS
+                    and len(sick) >= SUPPLY_MIN_SICK and config.MATCH_END_TICK - tick >= SUPPLY_MIN_TICKS_LEFT):
                 self.s["supply_tick"], self.s["avio_short"] = tick, None
                 (config.RUN / "SUPPLY").write_text(str(tick))    # picked up by _st_next when the pipeline is idle
                 self._save()
                 log.info("repairs starved of avionics: spares flight requested")
-            for aid in pods:                                 # pods only: they earn; never spend spares on parked stages
-                a = asm.get(aid)
-                if a and a.get("node_id") == LEO and not a.get("in_transit") and a.get("health") is not None \
-                        and float(a["health"]) < (REPAIR_BELOW if aid in pods else 0.60) and tick - tried.get("r" + aid, -9999) >= 40:
+            eligible = sorted((aid for aid in pods if asm[aid].get("node_id") == LEO
+                               and not asm[aid].get("in_transit") and asm[aid]["health"] < REPAIR_BELOW
+                               and tick - tried.get("r" + aid, -9999) >= 40), key=lambda aid: asm[aid]["health"])
+            critical = [aid for aid in eligible if asm[aid]["health"] < .55][:5]
+            if len(critical) > 1 and not self.s.get("parts_short"):
+                for aid in critical:
                     tried["r" + aid] = tick
-                    self._save()
-                    return {"id": f"hk-repair-{aid}-{tick}", "source": "mission", "actions": [{"kind": "repair_assembly", "assembly_id": aid}],
-                            "rationale": f"{aid} health {a['health']}: in-orbit repair with salvaged parts"}
+                self._save()
+                return {"id": f"hk-repair-critical-{tick}", "source": "mission",
+                        "actions": [{"kind": "repair_assembly", "assembly_id": aid} for aid in critical],
+                        "rationale": "repair critically damaged hardware first"}
+            if self.s["step"] == "next" and not self.s.get("hold"):
+                from .salvage import next_wreck
+                wreck = next_wreck(self.world)
+                if wreck:
+                    return {"id": "hk-wreck-" + wreck, "source": "mission",
+                            "actions": [{"kind": "scrap_assembly", "assembly_id": wreck}],
+                            "rationale": "confirmed zero-health wreck on signed list"}
+            if eligible:
+                aid = eligible[0]
+                tried["r" + aid] = tick
+                self._save()
+                return {"id": f"hk-repair-{aid}-{tick}", "source": "mission", "actions": [{"kind": "repair_assembly", "assembly_id": aid}],
+                        "rationale": f"{aid} health {asm[aid]['health']}: in-orbit repair with salvaged parts"}
         return None
 
     def on_submit(self, prop, status, info):
@@ -488,6 +518,8 @@ class Mission:
             p["cur_fuel"] = a.get("fuel_t")
             if p.get("kind") == "supply":
                 p["tug"], p["status"], p["dest"], p["probe"] = p["cur"], "supply", LEO, ["skip"]
+                s["parts_short"] = s["avio_short"] = None
+                s["last_delivery"] = self.world.tick
                 log.info("SUPPLY flight delivered %s to %s", SUPPLY_CARGO, LEO)
                 s["hk_try"] = {k: v for k, v in s.get("hk_try", {}).items() if not k.startswith("r")}   # retry repairs now
                 self._go("keeper")
@@ -759,6 +791,34 @@ class Mission:
     def _res_next(self, acts, rec, oks):
         pass
 
+    def _recovery_window(self):
+        try:
+            first, deadline = map(int, (config.SIGNOFFS / "RECOVERY").read_text().split())
+        except (OSError, ValueError):
+            return False
+        return first if first > 0 and self.world.tick < deadline else None
+
+    def _recovery_due(self):
+        """One signed recovery window, capped at three supply missions including manual requests."""
+        s, w = self.s, self.world
+        first = self._recovery_window()
+        if not first or first > s["pod"] + 1 or w.cash() < 1_200_000:
+            return False
+        flights = [p for n, p in s["pods"].items() if int(n) >= first and p.get("kind") == "supply"]
+        if len(flights) >= 3 or any(p.get("status") != "supply" for p in flights):
+            return False
+        shortage = max(s.get("parts_short") or 0, s.get("avio_short") or 0)
+        if not shortage or w.tick - shortage > 16 or shortage <= s.get("last_delivery", 0):
+            return False
+        live = w.assemblies()
+        if any(live.get(x, {}).get("node_id") == LEO for p in s["pods"].values()
+               for x in [p.get("tug")] + list(p.get("tankers") or []) if x and x != p.get("asm")):
+            return False
+        sick = [live[p["asm"]] for p in s["pods"].values()
+                if p.get("status") == "earning" and p.get("asm") in live
+                and live[p["asm"]].get("node_id") == LEO and .05 < (live[p["asm"]].get("health") or 0) < .80]
+        return len(sick) >= SUPPLY_MIN_SICK and w.tick - s.get("last_delivery", -100) >= 6
+
     def _st_next(self):
         s = self.s
         if (config.RUN / "TENDER").exists() and not s.get("tender_pod") and self.world.cash() > 450_000:
@@ -770,8 +830,11 @@ class Mission:
             self._go("tbp")
             return None
         sup = config.RUN / "SUPPLY"
-        if sup.exists() and self.world.cash() > 450_000:
-            sup.unlink()
+        recovery = self._recovery_window()
+        requested = self._recovery_due() if recovery else sup.exists() and self.world.cash() > 450_000
+        if requested and supply_clear(self.world):
+            sup.unlink(missing_ok=True)
+            s["supply_tick"] = self.world.tick
             s["pod"] += 1
             s["f"] = 0
             self.pod()["kind"] = "supply"

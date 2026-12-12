@@ -26,6 +26,7 @@ CAP_PRE_REVENUE = 1_600_000.0        # cumulative (conservatively estimated) spe
 NEV_FLOOR_FRAC = 0.35                # pause all spending below this fraction of START_NEV (campaign capex is ~25%)
 DEBRIS_MAX_RISK_PCT = 6.0            # deploy / transit destination gate (collision_risk_pct)
 LEO_MAX_DEBRIS_T = 4.0               # with signoffs/LEO_OK: leo_return allowed only while its debris field is below this (t)
+SUPPLY_MAX_DEBRIS_T = 10.0
 LEO_MAX_RISK_PCT = 100.0             # risk % rises with our own occupancy; wear follows debris tonnes, so gate on tonnes
 DEEP_MAX_RISK_PCT = 20.0             # meo_ring / geo_ring: wear follows debris tonnes (observed), so gate on tonnes
 DEEP_MAX_DEBRIS_T = 1.0

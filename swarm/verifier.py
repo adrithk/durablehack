@@ -2,7 +2,8 @@
 verify(proposal, world, store) -> Verdict(ok, reasons, est_cost). A proposal = {"id","source","actions":[...],"rationale"}."""
 import re
 from dataclasses import dataclass, field
-from . import config, rollout
+from . import config, rollout, salvage
+from .mission import supply_clear
 from .vmlint import lint_source
 
 REQUIRED = {
@@ -132,7 +133,11 @@ def verify(proposal, world, store) -> Verdict:
             if len(actions) != 1 or proposal.get("id") != "hk-duty-bind":
                 reasons.append(f"{tag}: duty rollout requires one dedicated bind")
         if k == "scrap_assembly":
-            # single exception to the deny-list: the mission may scrap its OWN spent, off-Earth lifter stage
+            aid = a.get("assembly_id")
+            if (aid and proposal.get("id") == "hk-wreck-" + aid and proposal.get("source") == "mission"
+                    and len(actions) == 1 and set(a) == {"kind", "assembly_id"} and aid == salvage.next_wreck(world)):
+                continue
+            # Only the mission may scrap its own registered spent stage.
             ent = world.registry["assemblies"].get(a.get("assembly_id")) or {}
             live = world.assemblies().get(a.get("assembly_id")) or {}
             if not (proposal.get("source") == "mission" and ent.get("spent_stage") and live and not str(live.get("node_id", "")).startswith("earth")
@@ -256,8 +261,10 @@ def _gates(tag, a, world, store, source=None):
             final = reg["notes"].get("final_node")
             if risk is None:
                 r.append(f"{tag}: unknown destination risk")
-            elif "avionics" in (a.get("cargo") or {}) and not a.get("kits") and source == "mission" and dst == "leo_return":
-                pass                                       # spares flight: carries no pod, and the fleet needs it most when debris is high
+            elif ({"avionics", "structural_parts"}.intersection(a.get("cargo") or {})
+                  and not a.get("kits") and source == "mission" and dst == "leo_return"):
+                if not supply_clear(world):
+                    r.append(f"{tag}: DEBRIS GATE: spares require fresh leo_return debris <= 10 t")
             elif not node_ok(world, dst)[0] and not (str(src).startswith("earth") and final and node_ok(world, final)[0]):
                 r.append(f"{tag}: DEBRIS GATE: destination {dst} risk {risk:.1f}% and no safe final_node planned")
     if k == "set_policy":
